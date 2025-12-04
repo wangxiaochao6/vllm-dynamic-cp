@@ -136,8 +136,8 @@ class Scheduler(SchedulerInterface):
         self.pcp_world_size = vllm_config.parallel_config.prefill_context_parallel_size
 
         # dynamic pcp
-        self.enable_dynamic_pcp = True
-        self.dynamic_pcp_threshold = [128]
+        self.enable_dynamic_pcp = envs.VLLM_ENABLE_DYNAMIC_PREFILL_CONTEXT_PARALLEL
+        self.dynamic_pcp_threshold = [envs.VLLM_DYNAMIC_PREFILL_CONTEXT_PARALLEL_THRESHOLD]
         self.dynamic_pcp_policy = (0, 0)
         self.balancer = None
         if self.pcp_world_size > 1 and self.enable_dynamic_pcp:

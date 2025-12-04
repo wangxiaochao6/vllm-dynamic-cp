@@ -236,6 +236,8 @@ if TYPE_CHECKING:
     VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
     VLLM_USE_V2_MODEL_RUNNER: bool = False
+    VLLM_ENABLE_DYNAMIC_PREFILL_CONTEXT_PARALLEL: bool = False
+    VLLM_DYNAMIC_PREFILL_CONTEXT_PARALLEL_THRESHOLD: int = 4096
 
 
 def get_default_cache_root():
@@ -1549,6 +1551,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Flag to enable v2 model runner.
     "VLLM_USE_V2_MODEL_RUNNER": lambda: bool(
         int(os.getenv("VLLM_USE_V2_MODEL_RUNNER", "0"))
+    ),
+    # Dynamic CP，只有CP开启的时候才能开启
+    "VLLM_ENABLE_DYNAMIC_PREFILL_CONTEXT_PARALLEL": lambda: bool(
+        int(os.getenv("VLLM_ENABLE_DYNAMIC_PREFILL_CONTEXT_PARALLEL", '0'))
+    ),
+    # Dynamic CP 阈值
+    "VLLM_DYNAMIC_PREFILL_CONTEXT_PARALLEL_THRESHOLD": lambda: int(
+        int(os.getenv("VLLM_DYNAMIC_PREFILL_CONTEXT_PARALLEL_THRESHOLD", 4096))
     ),
 }
 
