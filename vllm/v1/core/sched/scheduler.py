@@ -37,6 +37,7 @@ from vllm.v1.core.sched.output import (
     NewRequestData,
     SchedulerOutput,
 )
+from vllm.v1.core.sched.dynamic_bucket_load_balancer import NoStandardBucketLoadBalancer
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
@@ -134,6 +135,16 @@ class Scheduler(SchedulerInterface):
         self.dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
         self.pcp_world_size = vllm_config.parallel_config.prefill_context_parallel_size
 
+        # dynamic pcp
+        self.enable_dynamic_pcp = True
+        self.dynamic_pcp_threshold = [128]
+        self.dynamic_pcp_policy = (0, 0)
+        self.balancer = None
+        if self.pcp_world_size > 1 and self.enable_dynamic_pcp:
+            self.balancer = NoStandardBucketLoadBalancer(
+                num_buckets=self.pcp_world_size,
+                max_length=self.dynamic_pcp_threshold[0])
+
         # req_id -> Request
         self.requests: dict[str, Request] = {}
         # Scheduling policy
@@ -198,6 +209,7 @@ class Scheduler(SchedulerInterface):
             pcp_world_size=self.pcp_world_size,
             hash_block_size=self.block_size,
             metrics_collector=self.kv_metrics_collector,
+            enable_dynamic_pcp=self.enable_dynamic_pcp,
         )
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self.use_v2_model_runner = envs.VLLM_USE_V2_MODEL_RUNNER
@@ -413,6 +425,10 @@ class Scheduler(SchedulerInterface):
 
         # Next, schedule the WAITING requests.
         if not preempted_reqs:
+            is_first_request = True
+            dynamic_pcp_size = self.pcp_world_size
+            dynamic_pcp_ranks: dict[str, int] = {}
+
             while self.waiting and token_budget > 0:
                 if len(self.running) == self.max_num_running_reqs:
                     break
@@ -569,6 +585,29 @@ class Scheduler(SchedulerInterface):
                 else:
                     num_encoder_tokens = 0
 
+                request.dynamic_pcp_ranks: list[int] = []
+                if self.pcp_world_size > 1 and self.enable_dynamic_pcp:
+                    if is_first_request:
+                        first_request_num_new_tokens = request.num_tokens - num_computed_tokens
+                        if first_request_num_new_tokens < self.dynamic_pcp_threshold[0]:
+                            dynamic_pcp_size = 1
+
+                    # BP case
+                    if dynamic_pcp_size == 1:
+                        if is_first_request:
+                            # make sure that rank 0 has request
+                            dynamic_pcp_ranks[request.request_id] = 0
+                        else:
+                            dynamic_pcp_ranks[request.request_id] = self.balancer.dispatch_task_without_id(num_new_tokens)
+                        request.dynamic_pcp_ranks.append(dynamic_pcp_ranks[request.request_id])
+
+                    print(f'>>>>>>>>> is_first_request: {is_first_request}, dynamic_pcp_size::{dynamic_pcp_size}, request_id:: {request.request_id}, '
+                          f'num_new_tokens:: {request.num_tokens - num_computed_tokens}, '
+                          f'dynamic_pcp_ranks:: {dynamic_pcp_ranks}')
+
+                    if is_first_request:
+                        is_first_request = False
+
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_new_tokens + num_external_computed_tokens,
@@ -577,6 +616,7 @@ class Scheduler(SchedulerInterface):
                     num_lookahead_tokens=effective_lookahead_tokens,
                     delay_cache_blocks=load_kv_async,
                     num_encoder_tokens=num_encoder_tokens,
+                    pool_ids=request.dynamic_pcp_ranks,
                 )
 
                 if new_blocks is None:
@@ -646,6 +686,10 @@ class Scheduler(SchedulerInterface):
                         self.encoder_cache_manager.allocate(request, i)
                         if self.ec_connector is not None:
                             self.ec_connector.update_state_after_alloc(request, i)
+        
+        if self.pcp_world_size > 1 and self.enable_dynamic_pcp:
+            self.balancer.release_all_tasks()
+
         # Put back any skipped requests at the head of the waiting queue
         if skipped_waiting_requests:
             self.waiting.prepend_requests(skipped_waiting_requests)
@@ -723,6 +767,8 @@ class Scheduler(SchedulerInterface):
             # the previous and the current steps.
             finished_req_ids=self.finished_req_ids,
             free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
+            dynamic_pcp_size=dynamic_pcp_size,
+            dynamic_pcp_ranks=dynamic_pcp_ranks,
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -1122,6 +1168,8 @@ class Scheduler(SchedulerInterface):
                 stopped = check_stop(request, self.max_model_len, pooler_output)
 
             if stopped:
+                # Prefill: model结束后，设置请求的kv_transfer_params
+                request.dynamic_pcp_size = scheduler_output.dynamic_pcp_size # 将请求的KVCache存放信息（是按照CP还是DP）告诉D节点
                 kv_transfer_params = self._free_request(request)
                 if status_before_stop == RequestStatus.RUNNING:
                     stopped_running_reqs.add(request)

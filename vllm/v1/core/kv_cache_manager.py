@@ -11,6 +11,7 @@ from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.multi_block_pool import MultiBlockPool
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request
@@ -104,6 +105,7 @@ class KVCacheManager:
         dcp_world_size: int = 1,
         pcp_world_size: int = 1,
         metrics_collector: KVCacheMetricsCollector | None = None,
+        enable_dynamic_pcp: bool = False,
     ) -> None:
         self.max_model_len = max_model_len
 
@@ -126,6 +128,7 @@ class KVCacheManager:
             pcp_world_size=pcp_world_size,
             hash_block_size=hash_block_size,
             metrics_collector=self.metrics_collector,
+            enable_dynamic_pcp=enable_dynamic_pcp,
         )
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
@@ -193,6 +196,10 @@ class KVCacheManager:
             )
         )
 
+        # todo: for dynamic cp, computed blocks maybe included in dynamic cp    # 【问题】：需要适配prefix caching?会有啥隐藏的问题？hash表都在host侧，直接查找是不是就可以了？
+        #  ranks(pool ids)
+        # 后期期望匹配后，如果在另外一张卡上，会判断下是否去拉取，BP之间通信当前还没有，需要再加，并且再评估通信开销与prefix caching收益权衡大小。
+
         if self.log_stats:
             assert self.prefix_cache_stats is not None
             self.prefix_cache_stats.record(
@@ -212,6 +219,7 @@ class KVCacheManager:
         num_lookahead_tokens: int = 0,
         delay_cache_blocks: bool = False,
         num_encoder_tokens: int = 0,
+        pool_ids: list[int] = None,
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
 
@@ -279,9 +287,14 @@ class KVCacheManager:
             num_tokens=num_tokens_need_slot,
             new_computed_blocks=new_computed_block_list,
             num_encoder_tokens=num_encoder_tokens,
+            pool_ids=pool_ids,
         )
 
-        if num_blocks_to_allocate > self.block_pool.get_num_free_blocks():
+        if isinstance(self.block_pool, MultiBlockPool):
+            num_free_blocks = self.block_pool.get_num_free_blocks_by_pool(pool_ids)
+        else:
+            num_free_blocks = self.block_pool.get_num_free_blocks()
+        if num_blocks_to_allocate > num_free_blocks:
             # Cannot allocate new blocks
             return None
 
@@ -301,7 +314,8 @@ class KVCacheManager:
             )
 
         new_blocks = self.coordinator.allocate_new_blocks(
-            request.request_id, num_tokens_need_slot, num_encoder_tokens
+            request.request_id, num_tokens_need_slot, num_encoder_tokens,
+            pool_ids
         )
 
         # P/D: delay caching blocks if we have to recv from
